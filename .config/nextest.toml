@@ -1,0 +1,40 @@
+# Per-test timeouts.
+#
+# `cargo test` has no per-test timeout: one test that blocks takes the whole
+# job down with it, and the job log shows only that the step never finished —
+# the offending test is never named. The first CI run of this workflow spent
+# 49 minutes in the `Test` step and was cancelled by the job timeout without
+# identifying a culprit.
+#
+# nextest kills a test that outlives its budget and reports it by name, so a
+# hang costs seconds and arrives with a name attached.
+
+[profile.default]
+# Warn at 60s, kill at 180s.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Used by CI. Nothing in this suite legitimately runs longer than a few
+# seconds — the slowest are the background-shell tests, capped at 5s — so a
+# test still alive at 15s is stuck, not slow. Killing it early keeps the whole
+# run short even when many tests hang for the same underlying reason: the
+# first CI attempt had ~365 tests on a 2-vCPU runner, and if even a third of
+# them block, a 180s budget turns a hang into an hour.
+#
+# `slow-timeout` warns into the log at the period; `terminate-after` multiplies
+# it before the killing. 15s x 1 means: warn and kill at the same 15s mark.
+[profile.ci]
+fail-fast = false
+retries = 0
+# Warn at 30s, kill at 60s.
+#
+# The previous CI value was 10s, which was wrong and cost a week: the
+# background-shell tests in `src/tools/shell.rs` legitimately run a foreground
+# command with a 10s budget and a backgrounded `sleep 30`, so a test that is
+# merely slow got SIGKILLed mid-flight. Killed tests leave their children
+# alive, and children of a shell test hold descriptors that outlive it — a
+# timeout set below the suite's real worst case manufactures the very hangs it
+# is meant to catch.
+#
+# 60s is ~4x the slowest legitimate test and still short enough that a true
+# hang costs a minute and arrives with the test's name in the log.
+slow-timeout = { period = "30s", terminate-after = 2 }
