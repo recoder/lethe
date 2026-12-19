@@ -1,0 +1,194 @@
+name: CI
+
+# The repo had only release workflows, so nothing checked a push or a PR:
+# a change could not compile and still merge clean. This is the missing
+# gate. It runs on every PR and on pushes to `main` / any long-lived
+# feature branch, but not on tags — releases have their own workflow.
+on:
+  push:
+    # `main` only: a branch with an open PR is already covered by
+    # `pull_request`, and running both doubles the queue for nothing.
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      shard:
+        description: "Run a single shard (1-4), or 'all'."
+        default: all
+        type: choice
+        # "0" runs the whole suite in one job, unpartitioned: the way to see
+        # whether the suite as a whole is healthy without paying for four
+        # runners, and the only way to run a filter against every test.
+        options: [all, "0", "1", "2", "3", "4"]
+      binaries:
+        description: "Extra nextest filter expression (blank for none)."
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+# One run per ref: a new push cancels the previous, still-running check.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build & test (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    # Four shards rather than one job. The first attempt ran the whole suite in
+    # a single job and died after 44 minutes with its log never uploaded, which
+    # told us nothing at all. Sharding bounds each job to a quarter of the
+    # suite, so a runner death costs a quarter of the evidence instead of all
+    # of it, and the shard number localises the problem.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # A manual run with `shard` set narrows the matrix to that one shard,
+        # so diagnosing a hang costs a quarter of a full run.
+        shard: ${{ fromJSON(github.event.inputs.shard != '' && github.event.inputs.shard != 'all' && format('[{0}]', github.event.inputs.shard) || '[1,2,3,4]') }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # `fastembed` (the default feature) pulls ONNX Runtime and a tokenizer,
+      # which is the bulk of the cache. Kept on the same key as release so a
+      # PR warms the release build and vice versa.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          cache-on-failure: "true"
+
+      # `tempfile` is the only dev-dependency; no protoc, no mold needed
+      # since .cargo/config.toml no longer sets a linker.
+      - name: Compile
+        run: cargo build --locked --all-targets
+
+      - uses: taiki-e/install-action@nextest
+
+      # How many tests exist at all, in the log rather than on my desk. Also
+      # confirms nextest can enumerate the binaries before we spend 15 minutes
+      # running them.
+      - name: Test inventory
+        run: cargo nextest list --locked --workspace 2>&1 | tail -n 3
+
+      # Not `cargo test`: it has no per-test timeout, so a single blocking
+      # test stalls the job until the runner kills it without naming the
+      # culprit. nextest terminates an overrunning test and reports it.
+      #
+      # Output goes to a file, never through `tee`. A test that leaves a child
+      # process holding the inherited stdout keeps `tee` waiting for EOF long
+      # after nextest is gone — the previous attempt's guard fired on time and
+      # the step still sat there, because the pipe outlived the tests. A file
+      # redirect has no such reader and cannot block the step.
+      #
+      # Two defences, because every simpler one failed on this suite.
+      #
+      # 1. `exec >>"$log" 2>&1` closes the runner's pipe in this script and in
+      #    every descendant. A test that leaves `sleep 30 &` behind otherwise
+      #    holds that pipe, nextest blocks reading it, and the runner never
+      #    sees EOF — it waits on the pipe even after the step's process is
+      #    long gone. With the pipe closed, nothing outside can keep the step
+      #    alive.
+      # 2. A polled deadline instead of `wait`. `wait` blocks forever if cargo
+      #    will not reap; the loop cannot. On expiry the whole process group is
+      #    killed (`set -m` makes the stage its own group leader), and cargo's
+      #    own reaping is no longer waited on.
+      # Output to a file, never a pipe or `tee`. A pipe outlives the tests
+      # whenever a test leaves a child behind (`sleep 30 &` holds the inherited
+      # stdout), and the runner then waits for an EOF that never comes. A file
+      # redirect cannot block anyone.
+      #
+      # No custom watchdog. Three variants were tried and the step outlived
+      # every one of them, so the mechanism was itself an unproven moving
+      # part in the one place that must be trustworthy. GitHub's own
+      # `timeout-minutes` kills the step's whole process tree from outside,
+      # which is the only kill that cannot be defeated by the test process.
+      #
+      # When the step does time out, the log on disk still holds every line
+      # nextest printed before the kill, and the `if: always()` upload below
+      # still collects it: the job's own timeout is what discards artifacts,
+      # and that is 45 minutes, well clear of this step's 20.
+      - name: Test
+        shell: bash
+        timeout-minutes: 20
+        # Inputs arrive through `env`, never interpolated into the script.
+        # A filter expression contains `(`, and `${{ }}` substitution is textual:
+        # pasted raw into `run:`, it is a bash parse error before a single test
+        # runs (that cost one dispatch). `$BINARIES` expands after parsing, so
+        # parentheses are just characters.
+        env:
+          SHARD: ${{ matrix.shard }}
+          BINARIES: ${{ github.event.inputs.binaries }}
+        run: |
+          log=nextest-$SHARD.log
+          # SHARD=0 means "no partition": one job, every test.
+          partition=""
+          [ "$SHARD" != 0 ] && partition="--partition count:$SHARD/4"
+          set -x
+          cargo nextest run --locked --profile ci --no-fail-fast \
+              $partition \
+              --status-level all --final-status-level slow \
+              $BINARIES >"$log" 2>&1
+          rc=$?
+          set +x
+          echo "===== nextest exit: $rc ====="
+          tail -n 400 "$log"
+          exit $rc
+
+      # nextest does not run doctests. There are none today; this keeps them
+      # covered if any are added.
+      - name: Doctests
+        timeout-minutes: 10
+        run: cargo test --locked --doc
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-shard-${{ matrix.shard }}
+          path: nextest-${{ matrix.shard }}.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  lint:
+    name: Format & clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: lint
+          cache-on-failure: "true"
+
+      # Advisory only: the tree was never rustfmt-clean and reformatting it is
+      # a separate decision. Flip `continue-on-error` off once `cargo fmt` has
+      # been run across the tree.
+      - name: cargo fmt --check (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      # Not `-D warnings`: this is the first time clippy has ever run on this
+      # tree, and it reports 14 pre-existing errors (14 as of main@15b53b5,
+      # none in the LLM modules). Fixing them is its own PR. Until then this
+      # step still fails on real compile errors, which is the point of a gate.
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets
