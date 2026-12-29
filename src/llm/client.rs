@@ -217,6 +217,41 @@ pub struct LlmRouterConfig {
     pub api_base: String,
     pub max_output_tokens: u32,
     pub temperature_millidegrees: u32,
+    auth: RouterAuth,
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct RouterAuth {
+    openai_api_key: String,
+    openrouter_api_key: String,
+    opencode_go_api_key: String,
+}
+
+impl RouterAuth {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            openai_api_key: settings.llm.openai_api_key.clone(),
+            openrouter_api_key: settings.llm.openrouter_api_key.clone(),
+            opencode_go_api_key: settings.llm.opencode_go_api_key.clone(),
+        }
+    }
+
+    fn key_for_env(&self, env_name: &str) -> Option<&str> {
+        let key = match env_name {
+            "OPENAI_API_KEY" => &self.openai_api_key,
+            "OPENROUTER_API_KEY" => &self.openrouter_api_key,
+            "OPENCODE_GO_API_KEY" => &self.opencode_go_api_key,
+            _ => return None,
+        };
+        let key = key.trim();
+        (!key.is_empty()).then_some(key)
+    }
+}
+
+impl std::fmt::Debug for RouterAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouterAuth(REDACTED)")
+    }
 }
 
 impl LlmRouterConfig {
@@ -229,6 +264,7 @@ impl LlmRouterConfig {
             api_base: settings.llm.llm_api_base.clone(),
             max_output_tokens: settings.llm.llm_max_output,
             temperature_millidegrees: 700,
+            auth: RouterAuth::from_settings(settings),
         }
     }
 
@@ -325,8 +361,17 @@ pub struct LlmRouter {
 impl LlmRouter {
     pub fn new(config: LlmRouterConfig) -> Self {
         let client = build_client(&config);
-        let anthropic_oauth = AnthropicOAuthClient::from_env();
-        let openai_oauth = crate::llm::openai_oauth::OpenAiOAuthClient::from_env();
+        // A configured API base is an explicit OpenAI-compatible endpoint, so
+        // subscription OAuth tokens must not take part. Skipping the lookup also
+        // keeps custom-endpoint tests independent of local OAuth state.
+        let (anthropic_oauth, openai_oauth) = if normalize_api_base(&config.api_base).is_some() {
+            (None, None)
+        } else {
+            (
+                AnthropicOAuthClient::from_env(),
+                crate::llm::openai_oauth::OpenAiOAuthClient::from_env(),
+            )
+        };
         Self {
             client,
             config,
@@ -424,11 +469,17 @@ impl LlmRouter {
                 let error = anyhow::Error::new(error).context(format!(
                     "LLM streaming chat request failed for model {model}"
                 ));
+                let error_class = classify_error(&error);
+                tracing::warn!(
+                    model = %model,
+                    error_class = error_class.as_str(),
+                    "LLM stream request failed before streaming; retrying without streaming"
+                );
                 log_llm_interaction(
                     "chat_stream_error",
                     model,
                     request_log,
-                    json!({ "ok": false, "error": format!("{error:#}") }),
+                    json!({ "ok": false, "error_class": error_class.as_str() }),
                 );
                 let response = self.exec_chat_request_with_model(request, model).await?;
                 if let Some(text) = response.first_text() {
@@ -444,10 +495,12 @@ impl LlmRouter {
         let mut captured_usage: Option<Usage> = None;
         let mut reasoning_content: Option<String> = None;
         let mut stream_error: Option<anyhow::Error> = None;
+        let mut emitted_text_delta = false;
         while let Some(event) = stream.next().await {
             match event {
                 Ok(ChatStreamEvent::Chunk(chunk)) => {
                     if !chunk.content.is_empty() {
+                        emitted_text_delta = true;
                         on_delta(&chunk.content);
                     }
                 }
@@ -470,8 +523,6 @@ impl LlmRouter {
                 // recovered from the captured content at End.
                 Ok(_) => {}
                 Err(error) => {
-                    // Mid-stream failure: some deltas may already be on screen, so
-                    // we don't retry (that would duplicate text) — surface the error.
                     stream_error = Some(anyhow::Error::new(error).context(format!(
                         "LLM streaming chat request failed for model {model}"
                     )));
@@ -481,11 +532,46 @@ impl LlmRouter {
         }
 
         if let Some(error) = stream_error {
+            let error_class = classify_error(&error);
             log_llm_interaction(
                 "chat_stream_error",
                 model,
                 request_log,
-                json!({ "ok": false, "error": format!("{error:#}") }),
+                json!({
+                    "ok": false,
+                    "error_class": error_class.as_str(),
+                }),
+            );
+            // genai builds its HTTP/SSE stream lazily, so errors such as 429,
+            // 5xx, connection drops and provider error frames arrive after
+            // `exec_chat_stream` already returned Ok. If no assistant text has
+            // reached the caller yet, retrying without streaming is safe and
+            // must not lose the turn. Once text was emitted, keep it single:
+            // surface the error instead of duplicating visible output.
+            let fallback_safe = !emitted_text_delta
+                && !matches!(
+                    error_class,
+                    ErrorClass::OutOfCredits
+                        | ErrorClass::Auth
+                        | ErrorClass::ContextLength
+                        | ErrorClass::ProviderRejected
+                );
+            if fallback_safe {
+                tracing::warn!(
+                    model = %model,
+                    error_class = error_class.as_str(),
+                    "LLM stream failed before any text; retrying without streaming"
+                );
+                let response = self.exec_chat_request_with_model(request, model).await?;
+                if let Some(text) = response.first_text() {
+                    on_delta(text);
+                }
+                return Ok(response);
+            }
+            tracing::warn!(
+                model = %model,
+                error_class = error_class.as_str(),
+                "LLM stream failed mid-response"
             );
             return Err(error);
         }
@@ -578,12 +664,13 @@ impl LlmRouter {
                     let retryable = genai_error_is_retryable(&error);
                     let error = anyhow::Error::new(error)
                         .context(format!("LLM chat request failed for model {model}"));
+                    let error_class = classify_error(&error);
                     if retryable && attempt + 1 < GENAI_MAX_ATTEMPTS {
                         let wait = genai_retry_backoff(attempt);
                         tracing::warn!(
                             attempt = attempt + 1,
                             wait_ms = wait.as_millis() as u64,
-                            error = %format!("{error:#}"),
+                            error_class = error_class.as_str(),
                             "retryable LLM error — backing off and retrying"
                         );
                         last_error = Some(error);
@@ -594,7 +681,7 @@ impl LlmRouter {
                         "chat_error",
                         model,
                         request_log.clone(),
-                        json!({ "ok": false, "error": format!("{error:#}") }),
+                        json!({ "ok": false, "error_class": error_class.as_str() }),
                     );
                     return Err(error);
                 }
@@ -662,11 +749,244 @@ fn genai_retry_backoff(attempt: u32) -> Duration {
     Duration::from_millis((secs * 1000).min(4000))
 }
 
+/// Safe, content-free error classes for diagnostics and routing decisions.
+/// Use these in logs instead of raw error strings: provider errors can echo
+/// request bodies, URLs, tokens or tool arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorClass {
+    OutOfCredits,
+    RateLimited,
+    Auth,
+    ContextLength,
+    Timeout,
+    Transport,
+    StreamIncomplete,
+    StreamError,
+    ProviderUnavailable,
+    ProviderRejected,
+    Unknown,
+}
+
+impl ErrorClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfCredits => "out_of_credits",
+            Self::RateLimited => "rate_limited",
+            Self::Auth => "auth",
+            Self::ContextLength => "context_length",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::StreamIncomplete => "stream_incomplete",
+            Self::StreamError => "stream_error",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderRejected => "provider_rejected",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify an error chain without exposing its text in diagnostics.
+pub fn classify_error(error: &anyhow::Error) -> ErrorClass {
+    for cause in error.chain() {
+        if let Some(genai_error) = cause.downcast_ref::<genai::Error>() {
+            let class = class_from_genai_error(genai_error);
+            if class != ErrorClass::Unknown {
+                return class;
+            }
+        }
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    class_from_text(&text)
+}
+
+fn class_from_genai_error(error: &genai::Error) -> ErrorClass {
+    match error {
+        genai::Error::HttpError { status, body, .. } => {
+            let code = status.as_u16();
+            if code == 402 {
+                return ErrorClass::OutOfCredits;
+            }
+            if code == 429 {
+                return ErrorClass::RateLimited;
+            }
+            if matches!(code, 401 | 403) {
+                return ErrorClass::Auth;
+            }
+            if code == 408 {
+                return ErrorClass::Timeout;
+            }
+            if (400..500).contains(&code) {
+                let body = body.to_ascii_lowercase();
+                if looks_like_context_length(&body) {
+                    return ErrorClass::ContextLength;
+                }
+                return ErrorClass::ProviderRejected;
+            }
+            if (500..600).contains(&code) {
+                return ErrorClass::ProviderUnavailable;
+            }
+            ErrorClass::Unknown
+        }
+        genai::Error::ChatResponse { body, .. } => {
+            let body = body.to_string().to_ascii_lowercase();
+            if looks_like_out_of_credits(&body) {
+                ErrorClass::OutOfCredits
+            } else if looks_like_context_length(&body) {
+                ErrorClass::ContextLength
+            } else if looks_like_rate_limit(&body) {
+                ErrorClass::RateLimited
+            } else if looks_like_auth(&body) {
+                ErrorClass::Auth
+            } else if looks_like_unavailable(&body) {
+                ErrorClass::ProviderUnavailable
+            } else if looks_like_timeout(&body) {
+                ErrorClass::Timeout
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        genai::Error::WebStream { cause, .. } => {
+            let cause = cause.to_ascii_lowercase();
+            if looks_like_timeout(&cause) {
+                ErrorClass::Timeout
+            } else if looks_like_transport(&cause) {
+                ErrorClass::Transport
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        genai::Error::StreamParse { serde_error, .. } => {
+            let message = serde_error.to_string().to_ascii_lowercase();
+            if looks_like_context_length(&message) {
+                ErrorClass::ContextLength
+            } else if looks_like_rate_limit(&message) {
+                ErrorClass::RateLimited
+            } else if looks_like_auth(&message) {
+                ErrorClass::Auth
+            } else if looks_like_unavailable(&message) {
+                ErrorClass::ProviderUnavailable
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        _ => ErrorClass::Unknown,
+    }
+}
+
+fn class_from_text(text: &str) -> ErrorClass {
+    if looks_like_out_of_credits(text) {
+        ErrorClass::OutOfCredits
+    } else if looks_like_context_length(text) {
+        ErrorClass::ContextLength
+    } else if looks_like_rate_limit(text) {
+        ErrorClass::RateLimited
+    } else if looks_like_auth(text) {
+        ErrorClass::Auth
+    } else if text.contains("ended before completion")
+        || text.contains("ended without a response")
+        || text.contains("missing result")
+    {
+        ErrorClass::StreamIncomplete
+    } else if looks_like_timeout(text) {
+        ErrorClass::Timeout
+    } else if looks_like_transport(text) {
+        ErrorClass::Transport
+    } else if text.contains("stream failed")
+        || text.contains("stream decode failed")
+        || text.contains("stream error")
+        || text.contains("web stream error")
+        || text.contains("failed to parse stream")
+    {
+        ErrorClass::StreamError
+    } else if looks_like_unavailable(text) {
+        ErrorClass::ProviderUnavailable
+    } else if looks_like_provider_rejected(text) {
+        ErrorClass::ProviderRejected
+    } else {
+        ErrorClass::Unknown
+    }
+}
+
+fn looks_like_out_of_credits(text: &str) -> bool {
+    text.contains("out of credits") || text.contains("402 payment required")
+}
+
+fn looks_like_context_length(text: &str) -> bool {
+    text.contains("context_length_exceeded")
+        || text.contains("context length")
+        || text.contains("maximum context")
+        || text.contains("too many tokens")
+}
+
+fn looks_like_rate_limit(text: &str) -> bool {
+    text.contains("429")
+        || text.contains("too many requests")
+        || text.contains("rate-limited")
+        || text.contains("rate limit")
+        || text.contains("rate_limit")
+}
+
+fn looks_like_auth(text: &str) -> bool {
+    text.contains("401")
+        || text.contains("403")
+        || text.contains("unauthorized")
+        || text.contains("forbidden")
+        || text.contains("invalid api key")
+        || text.contains("authentication failed")
+        || text.contains("invalid_grant")
+}
+
+fn looks_like_timeout(text: &str) -> bool {
+    text.contains("timed out") || text.contains("timeout") || text.contains("504 gateway")
+}
+
+fn looks_like_transport(text: &str) -> bool {
+    text.contains("connection reset")
+        || text.contains("connection closed")
+        || text.contains("connection refused")
+        || text.contains("error sending request")
+        || text.contains("dns error")
+        || text.contains("unexpected eof")
+        || text.contains("broken pipe")
+}
+
+fn looks_like_unavailable(text: &str) -> bool {
+    [
+        "'500'",
+        "'502'",
+        "'503'",
+        "'504'",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "overloaded",
+        "server_error",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn looks_like_provider_rejected(text: &str) -> bool {
+    [
+        "'400'",
+        "'413'",
+        "'422'",
+        "400 bad request",
+        "422 unprocessable",
+        "invalid request",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 #[derive(Clone)]
 struct AnthropicOAuthClient {
     http: reqwest::Client,
     token_file: PathBuf,
+    token_url: String,
     tokens: Arc<Mutex<AnthropicOAuthTokens>>,
+    refresh_lock: Arc<Mutex<()>>,
     request_gate: Arc<Semaphore>,
     rate_limit_until: Arc<Mutex<Option<Instant>>>,
 }
@@ -719,7 +1039,9 @@ impl AnthropicOAuthClient {
                 .timeout(Duration::from_secs(600))
                 .build()
                 .ok()?,
+            refresh_lock: crate::llm::token_file::refresh_lock_for(&token_file),
             token_file,
+            token_url: ANTHROPIC_OAUTH_TOKEN_URL.to_string(),
             tokens: Arc::new(Mutex::new(tokens)),
             request_gate: Arc::new(Semaphore::new(oauth_max_concurrency())),
             rate_limit_until: Arc::new(Mutex::new(None)),
@@ -767,14 +1089,21 @@ impl AnthropicOAuthClient {
         options: &ChatOptions,
         on_delta: DeltaCallback<'_>,
     ) -> Result<ChatResponse> {
+        let emitted_delta = std::sync::atomic::AtomicBool::new(false);
+        let track_delta = |chunk: &str| {
+            if !chunk.is_empty() {
+                emitted_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_delta(chunk);
+        };
         match self
-            .call_messages_stream(model, request.clone(), options, on_delta)
+            .call_messages_stream(model, request.clone(), options, &track_delta)
             .await
         {
             Ok(response) => Ok(response),
             Err(
                 AnthropicOAuthError::RateLimited { .. } | AnthropicOAuthError::Transient { .. },
-            ) => {
+            ) if !emitted_delta.load(std::sync::atomic::Ordering::Relaxed) => {
                 // Pre-stream failure (rate limit / network blip before we
                 // got bytes back) — let the non-streaming path retry and
                 // surface the full text in one delta.
@@ -1009,24 +1338,66 @@ impl AnthropicOAuthClient {
                 break;
             }
         }
+        if let Some(error) = state.error.take() {
+            return Err(anyhow!("Anthropic OAuth stream failed: {error}").into());
+        }
+        if !state.done {
+            return Err(anyhow!("Anthropic OAuth stream ended before completion").into());
+        }
         Ok(state.into_response())
     }
 
     async fn ensure_access(&self) -> Result<(), AnthropicOAuthError> {
-        let refresh_token = {
+        {
             let tokens = self.tokens.lock().await;
             if tokens.env_access_token || !tokens.needs_refresh() {
                 return Ok(());
             }
+        }
+
+        // Lock order (never reversed):
+        // 1. per-token-file async refresh lock (single-flight in this process)
+        // 2. sidecar file lock (single-flight across processes)
+        // 3. token-state mutex, only for short reads/writes with no await
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        {
+            let tokens = self.tokens.lock().await;
+            if tokens.env_access_token || !tokens.needs_refresh() {
+                return Ok(());
+            }
+        }
+
+        let _file_lock = crate::llm::token_file::lock_token_file(&self.token_file).await?;
+
+        // Another process may have refreshed while we waited for the file
+        // lock. Re-read the token file and skip HTTP if the stored token is
+        // already fresh.
+        let disk_tokens = match read_anthropic_oauth_tokens(&self.token_file) {
+            Some(disk_tokens) if disk_tokens.is_fresh() => {
+                let mut tokens = self.tokens.lock().await;
+                *tokens = disk_tokens;
+                return Ok(());
+            }
+            other => other,
+        };
+        let disk_refresh_token = disk_tokens
+            .as_ref()
+            .and_then(|tokens| tokens.refresh_token.clone())
+            .filter(|token| !token.trim().is_empty());
+        let memory_refresh_token = {
+            let tokens = self.tokens.lock().await;
             tokens.refresh_token.clone()
         };
-        let Some(refresh_token) = refresh_token else {
+        let Some(refresh_token) =
+            disk_refresh_token.or(memory_refresh_token.filter(|token| !token.trim().is_empty()))
+        else {
             return Ok(());
         };
 
         let response = self
             .http
-            .post(ANTHROPIC_OAUTH_TOKEN_URL)
+            .post(&self.token_url)
             .json(&json!({
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
@@ -1063,25 +1434,28 @@ impl AnthropicOAuthClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Anthropic OAuth refresh response is missing access_token"))?
             .to_string();
-        let refresh_token = data
+        let new_refresh_token = data
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_string);
         let expires_in = data
             .get("expires_in")
             .and_then(Value::as_f64)
             .unwrap_or(3600.0);
 
-        let snapshot = {
-            let mut tokens = self.tokens.lock().await;
-            tokens.access_token = Some(access_token);
-            if let Some(refresh_token) = refresh_token {
-                tokens.refresh_token = Some(refresh_token);
-            }
-            tokens.expires_at = Some(unix_now_seconds() + expires_in);
+        let mut snapshot = {
+            let tokens = self.tokens.lock().await;
             tokens.clone()
         };
+        snapshot.access_token = Some(access_token);
+        snapshot.refresh_token = Some(new_refresh_token.unwrap_or(refresh_token));
+        snapshot.expires_at = Some(unix_now_seconds() + expires_in);
         write_anthropic_oauth_tokens(&self.token_file, &snapshot)?;
+        {
+            let mut tokens = self.tokens.lock().await;
+            *tokens = snapshot;
+        }
         Ok(())
     }
 
@@ -1102,6 +1476,15 @@ impl AnthropicOAuthClient {
 }
 
 impl AnthropicOAuthTokens {
+    fn is_fresh(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+            && self
+                .expires_at
+                .is_some_and(|expires_at| expires_at > unix_now_seconds() + 60.0)
+    }
+
     fn needs_refresh(&self) -> bool {
         let Some(refresh_token) = &self.refresh_token else {
             return false;
@@ -1121,7 +1504,7 @@ fn build_client(config: &LlmRouterConfig) -> Client {
             let Some(target) = router_target_for_model(&raw_model, &resolver_config) else {
                 return Ok(service_target);
             };
-            Ok(target.into_service_target())
+            Ok(target.into_service_target(&resolver_config.auth))
         },
     );
     Client::builder()
@@ -1138,10 +1521,14 @@ struct RouterTarget {
 }
 
 impl RouterTarget {
-    fn into_service_target(self) -> ServiceTarget {
+    fn into_service_target(self, configured_auth: &RouterAuth) -> ServiceTarget {
+        let auth = match configured_auth.key_for_env(&self.auth_env) {
+            Some(key) => AuthData::from_single(key),
+            None => AuthData::from_env(self.auth_env),
+        };
         ServiceTarget {
             endpoint: Endpoint::from_owned(self.endpoint),
-            auth: AuthData::from_env(self.auth_env),
+            auth,
             model: ModelIden::new(self.adapter, self.model_name),
         }
     }
@@ -1509,21 +1896,8 @@ fn read_anthropic_oauth_tokens(path: &Path) -> Option<AnthropicOAuthTokens> {
 }
 
 fn write_anthropic_oauth_tokens(path: &Path, tokens: &AnthropicOAuthTokens) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        bail!(
-            "Anthropic OAuth token path has no parent: {}",
-            path.display()
-        );
-    };
-    fs::create_dir_all(parent)?;
     let text = serde_json::to_string_pretty(tokens)?;
-    fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::llm::token_file::write_private_atomic(path, text.as_bytes())
 }
 
 fn oauth_max_concurrency() -> usize {
@@ -1571,7 +1945,10 @@ fn anthropic_request_body(model: &str, request: ChatRequest, options: &ChatOptio
                 // apply_cache_markers in agent.rs survive the OAuth path.
                 // Without this every heartbeat re-pays the full system
                 // prompt as fresh input.
-                let cache = message.options.as_ref().and_then(|o| o.cache_control.as_ref());
+                let cache = message
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.cache_control.as_ref());
                 let prev_len = system_blocks.len();
                 for text in message.content.texts() {
                     if !text.trim().is_empty() {
@@ -1753,7 +2130,10 @@ fn anthropic_assistant_content(content: MessageContent) -> Vec<Value> {
                     for signature in signatures {
                         if let Some(raw) = signature.strip_prefix("anthropic-thinking:")
                             && let Ok(block) = serde_json::from_str::<Value>(raw)
-                            && matches!(block.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking"))
+                            && matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("thinking" | "redacted_thinking")
+                            )
                         {
                             blocks.push(block);
                         }
@@ -1961,6 +2341,7 @@ struct AnthropicStreamState {
     blocks: Vec<StreamBlock>,
     usage: Usage,
     done: bool,
+    error: Option<String>,
 }
 
 enum StreamBlock {
@@ -1981,6 +2362,7 @@ impl AnthropicStreamState {
             blocks: Vec::new(),
             usage: Usage::default(),
             done: false,
+            error: None,
         }
     }
 
@@ -2077,14 +2459,21 @@ impl AnthropicStreamState {
                     }
                     "thinking_delta" => {
                         if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
-                            let previous = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
-                            let next = delta.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                            let previous = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let next = delta
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
                             block["thinking"] = Value::String(format!("{previous}{next}"));
                         }
                     }
                     "signature_delta" => {
                         if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
-                            block["signature"] = delta.get("signature").cloned().unwrap_or(Value::Null);
+                            block["signature"] =
+                                delta.get("signature").cloned().unwrap_or(Value::Null);
                         }
                     }
                     _ => {}
@@ -2097,7 +2486,15 @@ impl AnthropicStreamState {
             }
             "message_stop" => self.done = true,
             "error" => {
-                tracing::warn!(payload = %payload, "anthropic stream error frame");
+                let message = payload
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("message").and_then(Value::as_str))
+                    .unwrap_or("stream error");
+                self.error = Some(message.to_string());
+                self.done = true;
+                tracing::warn!("anthropic stream error frame");
             }
             _ => {}
         }
@@ -2171,7 +2568,8 @@ impl AnthropicStreamState {
                         call_id: id,
                         fn_name: name,
                         fn_arguments,
-                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
+                        thought_signatures: (!pending_thinking.is_empty())
+                            .then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
             }
@@ -2223,7 +2621,8 @@ fn anthropic_response_to_chat_response(data: Value, requested_model: &str) -> Re
                         call_id,
                         fn_name,
                         fn_arguments,
-                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
+                        thought_signatures: (!pending_thinking.is_empty())
+                            .then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
                 _ => {}
@@ -2547,6 +2946,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         assert_eq!(config.model_for(false), "gpt-5");
@@ -2563,6 +2963,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         // Unset -> no switching.
         assert!(!config.has_tool_model());
@@ -2584,6 +2985,198 @@ mod tests {
         for code in [400u16, 401, 403, 404, 422, 200] {
             assert!(!is_retryable_status(code), "{code} should not be retryable");
         }
+    }
+
+    #[test]
+    fn error_classification_returns_safe_classes() {
+        let out_of_credits = anyhow::anyhow!("LLM streaming chat request failed")
+            .context("Status: 402 Payment Required Body: {\"message\":\"Out of credits\"}");
+        assert_eq!(classify_error(&out_of_credits), ErrorClass::OutOfCredits);
+
+        let context = anyhow::anyhow!("provider error")
+            .context("context_length_exceeded: maximum context length reached");
+        assert_eq!(classify_error(&context), ErrorClass::ContextLength);
+
+        let rate_limited = anyhow::anyhow!("HTTP 429 Too Many Requests");
+        assert_eq!(classify_error(&rate_limited), ErrorClass::RateLimited);
+
+        let incomplete = anyhow::anyhow!("OpenAI OAuth stream ended before completion");
+        assert_eq!(classify_error(&incomplete), ErrorClass::StreamIncomplete);
+    }
+
+    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "http client closed before sending request headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        headers
+    }
+
+    async fn write_test_http_response(
+        stream: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    struct ScriptedLlmServer {
+        base_url: String,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for ScriptedLlmServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_scripted_llm_server(responses: Vec<(String, String)>) -> ScriptedLlmServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_clone = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = requests_clone.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let _ = read_test_http_request(&mut stream).await;
+                    let index = requests.fetch_add(1, Ordering::SeqCst);
+                    let (content_type, body) = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .cloned()
+                        .unwrap_or_else(|| ("application/json".to_string(), "{}".to_string()));
+                    write_test_http_response(&mut stream, &content_type, &body).await;
+                });
+            }
+        });
+        ScriptedLlmServer {
+            base_url: format!("http://{addr}/v1"),
+            requests,
+            task,
+        }
+    }
+
+    fn test_router_for_base(base_url: &str, model: &str) -> LlmRouter {
+        LlmRouter::new(LlmRouterConfig {
+            model: model.to_string(),
+            aux_model: String::new(),
+            tool_model: String::new(),
+            provider: "openai".to_string(),
+            api_base: base_url.to_string(),
+            max_output_tokens: 100,
+            temperature_millidegrees: 500,
+            auth: RouterAuth {
+                openai_api_key: "test-key".to_string(),
+                openrouter_api_key: String::new(),
+                opencode_go_api_key: String::new(),
+            },
+        })
+    }
+
+    fn chat_completion_json(text: &str) -> String {
+        json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_error_before_text_falls_back_to_non_streaming() {
+        let server = start_scripted_llm_server(vec![
+            (
+                "text/event-stream".to_string(),
+                "data: {\"error\":{\"message\":\"temporary upstream failure\",\"type\":\"server_error\"}}\n\n"
+                    .to_string(),
+            ),
+            ("application/json".to_string(), chat_completion_json("fallback reply")),
+        ])
+        .await;
+        let router = test_router_for_base(&server.base_url, "test-model");
+        let request = build_chat_request(vec![LlmMessage::user("hello")]);
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = deltas.clone();
+        let on_delta = move |chunk: &str| captured.lock().unwrap().push(chunk.to_string());
+
+        let response = router
+            .exec_chat_request_stream_with_model(request, "test-model", &on_delta, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.first_text(), Some("fallback reply"));
+        assert_eq!(*deltas.lock().unwrap(), vec!["fallback reply".to_string()]);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_error_after_text_is_not_retried() {
+        let server = start_scripted_llm_server(vec![
+            (
+                "text/event-stream".to_string(),
+                concat!(
+                    "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"error\":{\"message\":\"temporary upstream failure\",\"type\":\"server_error\"}}\n\n"
+                )
+                .to_string(),
+            ),
+            ("application/json".to_string(), chat_completion_json("duplicate"))
+        ])
+        .await;
+        let router = test_router_for_base(&server.base_url, "test-model");
+        let request = build_chat_request(vec![LlmMessage::user("hello")]);
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = deltas.clone();
+        let on_delta = move |chunk: &str| captured.lock().unwrap().push(chunk.to_string());
+
+        let error = router
+            .exec_chat_request_stream_with_model(request, "test-model", &on_delta, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(classify_error(&error), ErrorClass::ProviderUnavailable);
+        assert_eq!(*deltas.lock().unwrap(), vec!["partial".to_string()]);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2733,7 +3326,10 @@ mod tests {
         .unwrap();
         let call = response.tool_calls()[0].clone();
         assert_eq!(call.thought_signatures.as_ref().unwrap().len(), 1);
-        let replay = anthropic_assistant_content(MessageContent::from_parts(vec![ContentPart::ToolCall(call)]));
+        let replay =
+            anthropic_assistant_content(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                call,
+            )]));
         assert_eq!(replay[0], thinking);
         assert_eq!(replay[1]["type"], "tool_use");
     }
@@ -2747,9 +3343,25 @@ mod tests {
         state.apply(&json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}), &on_delta);
         state.apply(&json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}), &on_delta);
         let response = state.into_response();
-        let signature = &response.tool_calls()[0].thought_signatures.as_ref().unwrap()[0];
-        let block: Value = serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
+        let signature = &response.tool_calls()[0]
+            .thought_signatures
+            .as_ref()
+            .unwrap()[0];
+        let block: Value =
+            serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
         assert_eq!(block["signature"], "signed");
+    }
+
+    #[test]
+    fn anthropic_stream_records_error_frame_as_failure() {
+        let mut state = AnthropicStreamState::new("claude-opus-5-5");
+        let on_delta = |_: &str| {};
+        state.apply(
+            &json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            &on_delta,
+        );
+        assert!(state.done);
+        assert_eq!(state.error.as_deref(), Some("Overloaded"));
     }
 
     #[test]
@@ -2762,6 +3374,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2781,6 +3394,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 700,
+            auth: RouterAuth::default(),
         }
     }
 
@@ -2811,7 +3425,11 @@ mod tests {
         for model in ["openai/gpt-5-chat-latest", "openai/gpt-4o"] {
             let config = config_for(model, "");
             let target = router_target_for_model(model, &config).unwrap();
-            assert_eq!(target.adapter, AdapterKind::OpenAI, "{model} must stay on chat completions");
+            assert_eq!(
+                target.adapter,
+                AdapterKind::OpenAI,
+                "{model} must stay on chat completions"
+            );
         }
     }
 
@@ -2836,10 +3454,17 @@ mod tests {
     fn models_rejecting_sampling_parameters_drop_temperature() {
         let config = config_for("gpt-6-sol", "openai");
         for model in [
-            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
-            "openai/gpt-6-sol", "openrouter/openai/gpt-6-sol", "opencode-go/gpt-6-luna",
-            "gpt-5.6-terra", "o3-mini",
-            "claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "openai/gpt-6-sol",
+            "openrouter/openai/gpt-6-sol",
+            "opencode-go/gpt-6-luna",
+            "gpt-5.6-terra",
+            "o3-mini",
+            "claude-opus-5-5",
+            "claude-fable-5-1",
+            "claude-sonnet-5",
             "openrouter/anthropic/claude-opus-5.5",
         ] {
             assert!(
@@ -2879,6 +3504,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2898,6 +3524,7 @@ mod tests {
             api_base: "http://localhost:8090/v1".to_string(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2918,6 +3545,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2938,6 +3566,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(should_use_openai_oauth(&config.model, &config));
 
@@ -2957,6 +3586,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
 
@@ -2969,6 +3599,7 @@ mod tests {
             api_base: "http://localhost:8080/v1/".to_string(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
     }
@@ -2983,7 +3614,359 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
+    }
+
+    fn sample_anthropic_tokens(access_token: &str) -> AnthropicOAuthTokens {
+        AnthropicOAuthTokens {
+            access_token: Some(access_token.to_string()),
+            refresh_token: Some("rt".to_string()),
+            expires_at: Some(1_700_000_000.0),
+            env_access_token: false,
+        }
+    }
+
+    fn anthropic_token_dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn anthropic_token_file_replaces_existing_file_and_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        fs::write(&path, "{\"access_token\":\"old\"}").unwrap();
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("new-access")).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["access_token"], json!("new-access"));
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anthropic_token_file_is_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("secret")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("secret-2")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn anthropic_token_file_preserves_old_file_and_cleans_temp_on_pre_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("old-token")).unwrap();
+        let old_raw = fs::read_to_string(&path).unwrap();
+
+        crate::llm::token_file::fail_next_write_before_rename();
+        let error = write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("new-token"))
+            .expect_err("pre-rename failure must surface as an error");
+        assert!(!error.to_string().contains("new-token"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), old_raw);
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("after")).unwrap();
+        assert_eq!(
+            read_anthropic_oauth_tokens(&path)
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn concurrent_anthropic_token_writes_do_not_collide_or_corrupt() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("seed")).unwrap();
+
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for thread in 0..threads {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..25 {
+                    let tokens = sample_anthropic_tokens(&format!("access-{thread}-{i}"));
+                    write_anthropic_oauth_tokens(&path, &tokens).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["access_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("access-"))
+        );
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
+    }
+
+    fn expired_anthropic_tokens(access_token: &str, refresh_token: &str) -> AnthropicOAuthTokens {
+        AnthropicOAuthTokens {
+            access_token: Some(access_token.to_string()),
+            refresh_token: Some(refresh_token.to_string()),
+            expires_at: Some(unix_now_seconds() - 120.0),
+            env_access_token: false,
+        }
+    }
+
+    fn anthropic_refresh_test_client(path: &Path, token_url: &str) -> AnthropicOAuthClient {
+        AnthropicOAuthClient {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            token_file: path.to_path_buf(),
+            token_url: token_url.to_string(),
+            tokens: Arc::new(Mutex::new(expired_anthropic_tokens("old-at", "old-rt"))),
+            refresh_lock: crate::llm::token_file::refresh_lock_for(path),
+            request_gate: Arc::new(Semaphore::new(4)),
+            rate_limit_until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_anthropic_refreshes_single_flight_and_rotate_refresh_token() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &expired_anthropic_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(150)),
+        ])
+        .await;
+
+        let first = anthropic_refresh_test_client(&path, &server.url);
+        let second = anthropic_refresh_test_client(&path, &server.url);
+        let (first_result, second_result) =
+            tokio::join!(first.ensure_access(), second.ensure_access());
+        first_result.unwrap();
+        second_result.unwrap();
+
+        assert_eq!(server.request_count(), 1);
+        let request: Value = serde_json::from_str(&server.requests().remove(0)).unwrap();
+        assert_eq!(request["refresh_token"], json!("old-rt"));
+
+        for client in [&first, &second] {
+            let state = client.tokens.lock().await;
+            assert_eq!(state.access_token.as_deref(), Some("new-at"));
+            assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        }
+        let on_disk = read_anthropic_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
+
+        first.ensure_access().await.unwrap();
+        second.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn anthropic_refresh_waits_for_file_lock_and_reads_fresh_token_from_disk() {
+        use crate::llm::token_file::test_support::MockServer;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &expired_anthropic_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(Vec::new()).await;
+        let client = anthropic_refresh_test_client(&path, &server.url);
+        let probe = client.clone();
+        let file_lock = crate::llm::token_file::lock_token_file(&path)
+            .await
+            .unwrap();
+        let mut task = tokio::spawn(async move {
+            client
+                .ensure_access()
+                .await
+                .map_err(|error| error.to_string())
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "refresh must wait for the file lock");
+        assert_eq!(server.request_count(), 0);
+
+        let fresh = AnthropicOAuthTokens {
+            access_token: Some("external-at".to_string()),
+            refresh_token: Some("external-rt".to_string()),
+            expires_at: Some(unix_now_seconds() + 3600.0),
+            env_access_token: false,
+        };
+        write_anthropic_oauth_tokens(&path, &fresh).unwrap();
+        drop(file_lock);
+
+        let joined = tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .expect("refresh should finish after the file lock is released");
+        joined
+            .expect("refresh task panicked")
+            .expect("refresh should reuse the fresh token from disk");
+
+        assert_eq!(server.request_count(), 0);
+        let state = probe.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("external-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("external-rt"));
+        let on_disk = read_anthropic_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("external-at"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_refresh_failure_releases_locks_and_allows_retry() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &expired_anthropic_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(500, json!({"error": "temporary failure"})),
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "retry-at",
+                    "refresh_token": "retry-rt",
+                    "expires_in": 3600
+                }),
+            ),
+        ])
+        .await;
+        let client = anthropic_refresh_test_client(&path, &server.url);
+
+        let error = client
+            .ensure_access()
+            .await
+            .expect_err("HTTP failure must fail the refresh");
+        assert!(!error.to_string().contains("old-rt"));
+        assert_eq!(server.request_count(), 1);
+        let unchanged = read_anthropic_oauth_tokens(&path).unwrap();
+        assert_eq!(unchanged.access_token.as_deref(), Some("old-at"));
+        assert_eq!(unchanged.refresh_token.as_deref(), Some("old-rt"));
+
+        client.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 2);
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("retry-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("retry-rt"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_refresh_coordinates_across_processes() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer, RefreshChildGate};
+
+        if let Some(gate) = RefreshChildGate::from_env() {
+            let client = anthropic_refresh_test_client(&gate.token_file, &gate.token_url);
+            gate.signal_ready();
+            gate.wait_until_go().await;
+            let result = client.ensure_access().await;
+            let (access_token, refresh_token) = {
+                let state = client.tokens.lock().await;
+                (state.access_token.clone(), state.refresh_token.clone())
+            };
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            gate.write_result(&outcome, access_token.as_deref(), refresh_token.as_deref());
+            result.expect("child refresh must succeed");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &expired_anthropic_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(300)),
+        ])
+        .await;
+
+        let client = anthropic_refresh_test_client(&path, &server.url);
+        let gate = RefreshChildGate::new(tmp.path(), &path, &server.url);
+        let module = module_path!();
+        let test_name = format!(
+            "{}::anthropic_refresh_coordinates_across_processes",
+            module.strip_prefix("lethe::").unwrap_or(module)
+        );
+        let child = gate.spawn_child(&test_name);
+        gate.wait_for_ready().await;
+        gate.signal_go();
+        client
+            .ensure_access()
+            .await
+            .expect("parent refresh must succeed");
+        gate.wait_for_child(child).await;
+
+        assert_eq!(server.request_count(), 1);
+        let request: Value = serde_json::from_str(&server.requests().remove(0)).unwrap();
+        assert_eq!(request["refresh_token"], json!("old-rt"));
+
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("new-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        drop(state);
+
+        let child_result = gate.read_result();
+        assert_eq!(
+            child_result["ok"],
+            json!(true),
+            "child result: {child_result}"
+        );
+        assert_eq!(child_result["access_token"], json!("new-at"));
+        assert_eq!(child_result["refresh_token"], json!("new-rt"));
+
+        let on_disk = read_anthropic_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
     }
 }

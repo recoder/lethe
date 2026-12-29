@@ -60,7 +60,9 @@ const JWT_ACCOUNT_PATH: &str = "https://api.openai.com/auth";
 pub struct OpenAiOAuthClient {
     http: reqwest::Client,
     token_file: PathBuf,
+    token_url: String,
     tokens: Arc<Mutex<OpenAiOAuthTokens>>,
+    refresh_lock: Arc<Mutex<()>>,
     request_gate: Arc<Semaphore>,
     rate_limit_until: Arc<Mutex<Option<Instant>>>,
 }
@@ -118,7 +120,9 @@ impl OpenAiOAuthClient {
                 .timeout(Duration::from_secs(600))
                 .build()
                 .ok()?,
+            refresh_lock: crate::llm::token_file::refresh_lock_for(&token_file),
             token_file,
+            token_url: OPENAI_OAUTH_TOKEN_URL.to_string(),
             tokens: Arc::new(Mutex::new(tokens)),
             request_gate: Arc::new(Semaphore::new(oauth_max_concurrency())),
             rate_limit_until: Arc::new(Mutex::new(None)),
@@ -165,12 +169,21 @@ impl OpenAiOAuthClient {
         options: &ChatOptions,
         on_delta: DeltaCallback<'_>,
     ) -> Result<ChatResponse> {
+        let emitted_delta = std::sync::atomic::AtomicBool::new(false);
+        let track_delta = |chunk: &str| {
+            if !chunk.is_empty() {
+                emitted_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_delta(chunk);
+        };
         match self
-            .call_messages_stream(model, request.clone(), options, on_delta)
+            .call_messages_stream(model, request.clone(), options, &track_delta)
             .await
         {
             Ok(response) => Ok(response),
-            Err(OpenAiOAuthError::RateLimited { .. } | OpenAiOAuthError::Transient { .. }) => {
+            Err(OpenAiOAuthError::RateLimited { .. } | OpenAiOAuthError::Transient { .. })
+                if !emitted_delta.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
                 let response = self.exec_chat_request(model, request, options).await?;
                 if let Some(text) = response.first_text() {
                     on_delta(text);
@@ -197,7 +210,7 @@ impl OpenAiOAuthClient {
                 .ok_or_else(|| anyhow!("OpenAI OAuth access token is missing"))?;
             (access, tokens.account_id.clone())
         };
-        let body = openai_responses_body(model, request, options);
+        let body = openai_responses_body(model, request, options)?;
         let request_log = json!({
             "auth": "openai_oauth",
             "endpoint": OPENAI_RESPONSES_URL,
@@ -330,7 +343,7 @@ impl OpenAiOAuthClient {
                 .ok_or_else(|| anyhow!("OpenAI OAuth access token is missing"))?;
             (access, tokens.account_id.clone())
         };
-        let body = openai_responses_body(model, request, options);
+        let body = openai_responses_body(model, request, options)?;
         let mut headers = openai_oauth_headers(&access_token, account_id.as_deref());
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
 
@@ -410,14 +423,51 @@ impl OpenAiOAuthClient {
     }
 
     async fn ensure_access(&self) -> Result<(), OpenAiOAuthError> {
-        let refresh_token = {
+        {
             let tokens = self.tokens.lock().await;
             if tokens.env_access_token || !tokens.needs_refresh() {
                 return Ok(());
             }
+        }
+
+        // Lock order (never reversed):
+        // 1. per-token-file async refresh lock (single-flight in this process)
+        // 2. sidecar file lock (single-flight across processes)
+        // 3. token-state mutex, only for short reads/writes with no await
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        {
+            let tokens = self.tokens.lock().await;
+            if tokens.env_access_token || !tokens.needs_refresh() {
+                return Ok(());
+            }
+        }
+
+        let _file_lock = crate::llm::token_file::lock_token_file(&self.token_file).await?;
+
+        // Another process may have refreshed while we waited for the file
+        // lock. Re-read the token file and skip HTTP if the stored token is
+        // already fresh.
+        let disk_tokens = match read_openai_oauth_tokens(&self.token_file) {
+            Some(disk_tokens) if disk_tokens.is_fresh() => {
+                let mut tokens = self.tokens.lock().await;
+                *tokens = disk_tokens;
+                return Ok(());
+            }
+            other => other,
+        };
+        let disk_refresh_token = disk_tokens
+            .as_ref()
+            .and_then(|tokens| tokens.refresh_token.clone())
+            .filter(|token| !token.trim().is_empty());
+        let disk_account_id = disk_tokens.and_then(|tokens| tokens.account_id);
+        let memory_refresh_token = {
+            let tokens = self.tokens.lock().await;
             tokens.refresh_token.clone()
         };
-        let Some(refresh_token) = refresh_token else {
+        let Some(refresh_token) =
+            disk_refresh_token.or(memory_refresh_token.filter(|token| !token.trim().is_empty()))
+        else {
             return Ok(());
         };
 
@@ -428,7 +478,7 @@ impl OpenAiOAuthClient {
         ];
         let response = self
             .http
-            .post(OPENAI_OAUTH_TOKEN_URL)
+            .post(&self.token_url)
             .header("content-type", "application/x-www-form-urlencoded")
             .form(&form)
             .send()
@@ -460,9 +510,10 @@ impl OpenAiOAuthClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("OpenAI OAuth refresh response is missing access_token"))?
             .to_string();
-        let refresh_token = data
+        let new_refresh_token = data
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_string);
         let expires_in = data
             .get("expires_in")
@@ -470,19 +521,21 @@ impl OpenAiOAuthClient {
             .unwrap_or(3600.0);
         let new_account_id = extract_account_id_from_token_payload(&data);
 
-        let snapshot = {
-            let mut tokens = self.tokens.lock().await;
-            tokens.access_token = Some(access_token);
-            if let Some(refresh_token) = refresh_token {
-                tokens.refresh_token = Some(refresh_token);
-            }
-            tokens.expires_at = Some(unix_now_seconds() + expires_in);
-            if let Some(account_id) = new_account_id {
-                tokens.account_id = Some(account_id);
-            }
+        let mut snapshot = {
+            let tokens = self.tokens.lock().await;
             tokens.clone()
         };
+        snapshot.access_token = Some(access_token);
+        snapshot.refresh_token = Some(new_refresh_token.unwrap_or(refresh_token));
+        snapshot.expires_at = Some(unix_now_seconds() + expires_in);
+        if let Some(account_id) = new_account_id.or(disk_account_id) {
+            snapshot.account_id = Some(account_id);
+        }
         write_openai_oauth_tokens(&self.token_file, &snapshot)?;
+        {
+            let mut tokens = self.tokens.lock().await;
+            *tokens = snapshot;
+        }
         Ok(())
     }
 
@@ -503,6 +556,15 @@ impl OpenAiOAuthClient {
 }
 
 impl OpenAiOAuthTokens {
+    fn is_fresh(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+            && self
+                .expires_at
+                .is_some_and(|expires_at| expires_at > unix_now_seconds() + 60.0)
+    }
+
     fn needs_refresh(&self) -> bool {
         let Some(refresh_token) = &self.refresh_token else {
             return false;
@@ -552,6 +614,7 @@ fn build_user_agent() -> String {
 // --- Body shaping ------------------------------------------------------------
 
 const OPENAI_OAUTH_MAX_BODY_BYTES: usize = 500_000;
+pub(crate) const INTERNAL_USER_NUDGE_MARKER: &str = "lethe_internal_user_nudge";
 
 fn openai_body_size_bytes(body: &Value) -> usize {
     serde_json::to_vec(body)
@@ -559,29 +622,44 @@ fn openai_body_size_bytes(body: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn trim_openai_input_items(body: &mut Value) {
+fn trim_openai_input_items(body: &mut Value, user_boundaries: &[usize]) -> Result<()> {
+    let mut boundaries = user_boundaries.iter().copied().filter(|&index| index > 0);
+    let mut removed = 0;
     loop {
-        let needs_leading_trim = body
-            .get("input")
-            .and_then(Value::as_array)
-            .and_then(|input| input.first())
-            .is_some_and(|item| item.get("role").is_none());
-        let too_large = openai_body_size_bytes(body) > OPENAI_OAUTH_MAX_BODY_BYTES;
-        if !needs_leading_trim && !too_large {
-            break;
+        let body_bytes = openai_body_size_bytes(body);
+        if body_bytes <= OPENAI_OAUTH_MAX_BODY_BYTES {
+            return Ok(());
         }
-
-        let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
-            break;
+        let tool_bytes = body.get("tools").map_or(0, openai_body_size_bytes);
+        let input = body
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("OpenAI OAuth body has no input array"))?;
+        // Boundaries come from source messages; a generated tool image also
+        // serializes as role=user but belongs to its preceding tool exchange.
+        let Some(next_user) = boundaries.next() else {
+            let input_bytes = serde_json::to_vec(input).map_or(usize::MAX, |bytes| bytes.len());
+            return Err(anyhow!(
+                "OpenAI OAuth body exceeds byte budget: body={body_bytes} bytes, input={input_bytes} bytes, tools={tool_bytes} bytes, other={} bytes, limit={OPENAI_OAUTH_MAX_BODY_BYTES} bytes",
+                body_bytes
+                    .saturating_sub(input_bytes)
+                    .saturating_sub(tool_bytes)
+            ));
         };
-        if input.len() <= 1 {
-            break;
+        let cut = next_user.saturating_sub(removed);
+        if cut == 0 || cut > input.len() {
+            return Err(anyhow!("OpenAI OAuth input has no removable earlier turn"));
         }
-        input.remove(0);
+        input.drain(..cut);
+        removed = next_user;
     }
 }
 
-fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptions) -> Value {
+fn openai_responses_body(
+    model: &str,
+    request: ChatRequest,
+    _options: &ChatOptions,
+) -> Result<Value> {
     // System → instructions; everything else → typed input items.
     // max_tokens is intentionally not forwarded — the Codex endpoint
     // rejects token-limit params.
@@ -592,6 +670,7 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
         instructions_parts.push(system.trim().to_string());
     }
     let mut input_items: Vec<Value> = Vec::new();
+    let mut user_boundaries = Vec::new();
     for message in request.messages {
         match message.role {
             ChatRole::System => {
@@ -602,7 +681,25 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
                     }
                 }
             }
-            ChatRole::User => input_items.extend(openai_user_input_items(message.content)),
+            ChatRole::User => {
+                let marked = message.content.clone().into_parts().iter().any(|part| {
+                    matches!(
+                        part,
+                        ContentPart::Custom(custom)
+                            if matches!(
+                                custom.typ(),
+                                Some("lethe_tool_image_view") | Some(INTERNAL_USER_NUDGE_MARKER)
+                            )
+                    )
+                });
+                let items = openai_user_input_items(message.content);
+                let starts_with_user_item =
+                    items.first().and_then(|item| item["role"].as_str()) == Some("user");
+                if starts_with_user_item && !marked {
+                    user_boundaries.push(input_items.len());
+                }
+                input_items.extend(items);
+            }
             ChatRole::Assistant => {
                 input_items.extend(openai_assistant_input_items(message.content));
             }
@@ -630,14 +727,55 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
         "store": false,
         "stream": true,
     });
-    trim_openai_input_items(&mut body);
     if let Some(tools) = request.tools
         && !tools.is_empty()
     {
         let tools_json: Vec<Value> = tools.into_iter().map(openai_tool_schema).collect();
         body["tools"] = Value::Array(tools_json);
     }
-    body
+    validate_openai_tool_pairs(&body)?;
+    trim_openai_input_items(&mut body, &user_boundaries)?;
+    validate_openai_tool_pairs(&body)?;
+    Ok(body)
+}
+
+fn validate_openai_tool_pairs(body: &Value) -> Result<()> {
+    let mut calls = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in body["input"].as_array().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let id = item["call_id"].as_str().unwrap_or("");
+                if id.trim().is_empty() {
+                    return Err(anyhow!("OpenAI OAuth tool call has empty call ID"));
+                }
+                if !seen.insert(id.to_string()) {
+                    return Err(anyhow!("OpenAI OAuth duplicate tool call ID"));
+                }
+                calls.insert(id.to_string());
+            }
+            Some("function_call_output") => {
+                let id = item["call_id"].as_str().unwrap_or("");
+                if id.trim().is_empty() {
+                    return Err(anyhow!("OpenAI OAuth tool result has empty call ID"));
+                }
+                if !calls.remove(id) {
+                    return Err(anyhow!(
+                        "OpenAI OAuth tool result has no preceding matching call"
+                    ));
+                }
+            }
+            _ => {
+                if !calls.is_empty() {
+                    return Err(anyhow!(
+                        "OpenAI OAuth tool calls missing results before next message"
+                    ));
+                }
+            }
+        }
+    }
+    // Pending calls at the end are valid when constructing a request mid-turn.
+    Ok(())
 }
 
 fn openai_user_input_items(content: MessageContent) -> Vec<Value> {
@@ -704,14 +842,9 @@ fn openai_assistant_input_items(content: MessageContent) -> Vec<Value> {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let call_id = if call.call_id.is_empty() {
-                    format!("call_{}", short_uuid())
-                } else {
-                    call.call_id
-                };
                 tool_items.push(json!({
                     "type": "function_call",
-                    "call_id": call_id,
+                    "call_id": call.call_id,
                     "name": call.fn_name,
                     "arguments": arguments,
                 }));
@@ -1320,18 +1453,8 @@ fn read_openai_oauth_tokens(path: &Path) -> Option<OpenAiOAuthTokens> {
 }
 
 fn write_openai_oauth_tokens(path: &Path, tokens: &OpenAiOAuthTokens) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        bail!("OpenAI OAuth token path has no parent: {}", path.display());
-    };
-    fs::create_dir_all(parent)?;
     let text = serde_json::to_string_pretty(tokens)?;
-    fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::llm::token_file::write_private_atomic(path, text.as_bytes())
 }
 
 pub fn openai_oauth_available() -> bool {
@@ -1644,7 +1767,8 @@ mod tests {
 
     #[test]
     fn body_extracts_instructions_and_input_items() {
-        let body = openai_responses_body("gpt-5.2", make_request(), &ChatOptions::default());
+        let body =
+            openai_responses_body("gpt-5.2", make_request(), &ChatOptions::default()).unwrap();
         assert_eq!(body["instructions"], json!("be precise"));
         assert_eq!(body["store"], json!(false));
         assert_eq!(body["stream"], json!(true));
@@ -1671,7 +1795,7 @@ mod tests {
             .map(|idx| ChatMessage::user(format!("msg-{idx}:{huge}")))
             .collect::<Vec<_>>();
         let req = ChatRequest::new(messages);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let body_bytes = serde_json::to_vec(&body).unwrap().len();
         let input = body["input"].as_array().unwrap();
         assert!(body_bytes <= OPENAI_OAUTH_MAX_BODY_BYTES);
@@ -1693,14 +1817,14 @@ mod tests {
     #[test]
     fn body_falls_back_to_default_instructions_when_no_system() {
         let req = ChatRequest::new(vec![ChatMessage::user("hi")]);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         assert_eq!(body["instructions"], json!(DEFAULT_INSTRUCTIONS));
     }
 
     #[test]
     fn body_inserts_placeholder_when_input_is_empty() {
         let req = ChatRequest::new(vec![ChatMessage::system("only system")]);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], json!("user"));
@@ -1708,47 +1832,327 @@ mod tests {
     }
 
     #[test]
-    fn assistant_tool_call_becomes_flat_function_call_item() {
-        let mut req = ChatRequest::new(vec![]);
-        let parts = vec![
-            ContentPart::Text("calling now".to_string()),
-            ContentPart::ToolCall(ToolCall {
-                call_id: "abc".to_string(),
-                fn_name: "lookup".to_string(),
-                fn_arguments: json!({"q": "x"}),
-                thought_signatures: None,
-            }),
-        ];
-        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(parts)));
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+    fn tool_only_assistant_keeps_complete_parallel_exchange() {
+        use genai::chat::ToolResponse;
+        let calls: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                ContentPart::ToolCall(ToolCall {
+                    call_id: id.to_string(),
+                    fn_name: "lookup".to_string(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                })
+            })
+            .collect();
+        let mut req = ChatRequest::new(vec![ChatMessage::user("find both")]);
+        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(calls)));
+        for id in ["a", "b"] {
+            req = req.append_message(ChatMessage::from(ToolResponse::new(id, "found")));
+        }
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
-        assert_eq!(input.len(), 2, "assistant text + function_call → 2 items");
-        assert_eq!(input[0]["role"], json!("assistant"));
+        assert_eq!(input.len(), 5);
         assert_eq!(input[1]["type"], json!("function_call"));
-        assert_eq!(input[1]["call_id"], json!("abc"));
-        assert_eq!(input[1]["name"], json!("lookup"));
-        // arguments must be a JSON string (Codex expects serialized JSON)
-        assert!(input[1]["arguments"].is_string());
+        assert_eq!(input[4]["type"], json!("function_call_output"));
     }
 
     #[test]
-    fn tool_role_message_becomes_function_call_output() {
+    fn assistant_text_and_call_keeps_result() {
         use genai::chat::ToolResponse;
-        let mut req = ChatRequest::new(vec![]);
-        let message = ChatMessage {
-            role: ChatRole::Tool,
-            content: MessageContent::from_parts(vec![ContentPart::ToolResponse(
-                ToolResponse::new("abc".to_string(), "{\"ok\":true}".to_string()),
-            )]),
-            options: None,
+        let parts = vec![
+            ContentPart::Text("checking".into()),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "abc".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({"q":"x"}),
+                thought_signatures: None,
+            }),
+        ];
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("find x"),
+            ChatMessage::assistant(MessageContent::from_parts(parts)),
+            ChatMessage::from(ToolResponse::new("abc", "found")),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1]["role"], json!("assistant"));
+        assert_eq!(input[2]["call_id"], json!("abc"));
+        assert_eq!(input[2]["name"], json!("lookup"));
+        assert_eq!(input[2]["arguments"], json!(r#"{"q":"x"}"#));
+        assert_eq!(input[3]["call_id"], json!("abc"));
+        assert_eq!(input[3]["output"], json!("found"));
+    }
+
+    #[test]
+    fn standalone_call_and_output_conversion_preserves_fields() {
+        let call =
+            openai_assistant_input_items(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "abc".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({"q":"x"}),
+                    thought_signatures: None,
+                },
+            )]));
+        assert_eq!(call[0]["call_id"], json!("abc"));
+        assert_eq!(call[0]["name"], json!("lookup"));
+        assert_eq!(call[0]["arguments"], json!(r#"{"q":"x"}"#));
+        let output = openai_tool_result_input_items(MessageContent::from_parts(vec![
+            ContentPart::ToolResponse(genai::chat::ToolResponse::new("abc", "found")),
+        ]));
+        assert_eq!(output[0]["call_id"], json!("abc"));
+        assert_eq!(output[0]["output"], json!("found"));
+    }
+
+    #[test]
+    fn duplicate_and_empty_call_ids_are_rejected() {
+        let call = |id: &str| {
+            ContentPart::ToolCall(ToolCall {
+                call_id: id.into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            })
         };
-        req = req.append_message(message);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A"), call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("first"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+            ChatMessage::user("second"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::assistant(MessageContent::from_parts(
+            vec![call("")],
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::from(genai::chat::ToolResponse::new(
+            "", "done",
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+    }
+
+    #[test]
+    fn pending_call_is_valid_only_at_end() {
+        let pending = || {
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )]))
+        };
+        let req = ChatRequest::new(vec![ChatMessage::user("go"), pending()]);
+        assert!(openai_responses_body("gpt-5.2", req, &ChatOptions::default()).is_ok());
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            pending(),
+            ChatMessage::user("next"),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("missing results")
+        );
+    }
+
+    #[test]
+    fn body_trim_does_not_start_at_tool_image_user_item() {
+        let huge = "x".repeat(260_000);
+        let image = ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text("[Image from chart.png]".into()),
+            ContentPart::from_binary_base64("image/png", "aGVsbG8=", None),
+            ContentPart::Custom(genai::chat::CustomPart {
+                model_iden: None,
+                data: json!({"type":"lethe_tool_image_view"}),
+            }),
+        ]));
+        let req = ChatRequest::new(vec![
+            ChatMessage::user(huge.clone()),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", huge)),
+            image,
+            ChatMessage::user("current"),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], json!("function_call_output"));
-        assert_eq!(input[0]["call_id"], json!("abc"));
-        assert_eq!(input[0]["output"], json!("{\"ok\":true}"));
+        assert_eq!(input[0]["content"][0]["text"], json!("current"));
+    }
+
+    fn internal_nudge(text: &str) -> ChatMessage {
+        ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text(text.to_string()),
+            ContentPart::Custom(genai::chat::CustomPart {
+                model_iden: None,
+                data: json!({"type": INTERNAL_USER_NUDGE_MARKER}),
+            }),
+        ]))
+    }
+
+    #[test]
+    fn empty_user_message_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let call = || {
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )]))
+        };
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("x".repeat(520_000)),
+            call(),
+            ChatMessage::user(""),
+            ChatMessage::from(ToolResponse::new("A", "ok")),
+            ChatMessage::user("current"),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["role"], json!("user"));
+        assert_eq!(input[0]["content"][0]["text"], json!("current"));
+
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current"),
+            call(),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            ChatMessage::user(""),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn internal_nudge_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current question"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            internal_nudge("[WRAP UP: respond now]"),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn whitespace_only_call_ids_are_rejected() {
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "   ".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::from(genai::chat::ToolResponse::new(
+            " \t ", "done",
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+    }
+
+    #[test]
+    fn orphan_result_is_rejected() {
+        use genai::chat::ToolResponse;
+        let req = ChatRequest::new(vec![ChatMessage::from(ToolResponse::new("abc", "found"))]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("no preceding matching call"));
+    }
+
+    #[test]
+    fn body_includes_tool_schemas_and_rejects_oversized_current_cycle() {
+        let mut req = ChatRequest::new(vec![ChatMessage::user("latest")]);
+        req = req.append_tool(
+            Tool::new("huge").with_description("y".repeat(OPENAI_OAUTH_MAX_BODY_BYTES)),
+        );
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn body_trims_old_cycle_without_splitting_tool_exchange() {
+        use genai::chat::ToolResponse;
+        let huge = "é".repeat(130_000);
+        let mut req = ChatRequest::new(vec![ChatMessage::user(huge.clone())]);
+        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ToolCall(ToolCall {
+                call_id: "old".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            }),
+        ])));
+        req = req.append_message(ChatMessage::from(ToolResponse::new("old", huge)));
+        req = req.append_message(ChatMessage::user("latest"));
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["content"][0]["text"], json!("latest"));
+        assert!(openai_body_size_bytes(&body) <= OPENAI_OAUTH_MAX_BODY_BYTES);
     }
 
     #[test]
@@ -1832,22 +2236,371 @@ mod tests {
     // Env-rewriter tests live in `oauth_env::tests` — that's the shared
     // helper both login flows go through.
 
-    #[test]
-    fn token_file_round_trips_through_disk() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("openai_oauth_tokens.json");
-        let tokens = OpenAiOAuthTokens {
-            access_token: Some("at".to_string()),
+    fn sample_openai_tokens(access_token: &str) -> OpenAiOAuthTokens {
+        OpenAiOAuthTokens {
+            access_token: Some(access_token.to_string()),
             refresh_token: Some("rt".to_string()),
             expires_at: Some(1_700_000_000.0),
             account_id: Some("acct".to_string()),
             env_access_token: false,
-        };
+        }
+    }
+
+    fn openai_token_dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn token_file_round_trips_through_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        let tokens = sample_openai_tokens("at");
         write_openai_oauth_tokens(&path, &tokens).unwrap();
         let loaded = read_openai_oauth_tokens(&path).unwrap();
         assert_eq!(loaded.access_token.as_deref(), Some("at"));
         assert_eq!(loaded.refresh_token.as_deref(), Some("rt"));
         assert_eq!(loaded.account_id.as_deref(), Some("acct"));
         assert_eq!(loaded.expires_at, Some(1_700_000_000.0));
+    }
+
+    #[test]
+    fn token_file_replaces_existing_file_and_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        fs::write(&path, "{\"access_token\":\"old\"}").unwrap();
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("new-access")).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["access_token"], json!("new-access"));
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("secret")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("secret-2")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn token_file_preserves_old_file_and_cleans_temp_on_pre_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("old-token")).unwrap();
+        let old_raw = fs::read_to_string(&path).unwrap();
+
+        crate::llm::token_file::fail_next_write_before_rename();
+        let error = write_openai_oauth_tokens(&path, &sample_openai_tokens("new-token"))
+            .expect_err("pre-rename failure must surface as an error");
+        assert!(!error.to_string().contains("new-token"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), old_raw);
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("after")).unwrap();
+        assert_eq!(
+            read_openai_oauth_tokens(&path)
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn concurrent_token_writes_do_not_collide_or_corrupt() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("seed")).unwrap();
+
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for thread in 0..threads {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..25 {
+                    let tokens = sample_openai_tokens(&format!("access-{thread}-{i}"));
+                    write_openai_oauth_tokens(&path, &tokens).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["access_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("access-"))
+        );
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
+    }
+
+    fn expired_openai_tokens(access_token: &str, refresh_token: &str) -> OpenAiOAuthTokens {
+        OpenAiOAuthTokens {
+            access_token: Some(access_token.to_string()),
+            refresh_token: Some(refresh_token.to_string()),
+            expires_at: Some(unix_now_seconds() - 120.0),
+            account_id: Some("acct".to_string()),
+            env_access_token: false,
+        }
+    }
+
+    fn refresh_test_client(path: &Path, token_url: &str) -> OpenAiOAuthClient {
+        OpenAiOAuthClient {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            token_file: path.to_path_buf(),
+            token_url: token_url.to_string(),
+            tokens: Arc::new(Mutex::new(expired_openai_tokens("old-at", "old-rt"))),
+            refresh_lock: crate::llm::token_file::refresh_lock_for(path),
+            request_gate: Arc::new(Semaphore::new(4)),
+            rate_limit_until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_openai_refreshes_single_flight_and_rotate_refresh_token() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(150)),
+        ])
+        .await;
+
+        let first = refresh_test_client(&path, &server.url);
+        let second = refresh_test_client(&path, &server.url);
+        let (first_result, second_result) =
+            tokio::join!(first.ensure_access(), second.ensure_access());
+        first_result.unwrap();
+        second_result.unwrap();
+
+        assert_eq!(server.request_count(), 1);
+        let request = server.requests().remove(0);
+        assert!(request.contains("refresh_token=old-rt"));
+
+        for client in [&first, &second] {
+            let state = client.tokens.lock().await;
+            assert_eq!(state.access_token.as_deref(), Some("new-at"));
+            assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        }
+        let on_disk = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
+
+        first.ensure_access().await.unwrap();
+        second.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_refresh_waits_for_file_lock_and_reads_fresh_token_from_disk() {
+        use crate::llm::token_file::test_support::MockServer;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(Vec::new()).await;
+        let client = refresh_test_client(&path, &server.url);
+        let probe = client.clone();
+        let file_lock = crate::llm::token_file::lock_token_file(&path)
+            .await
+            .unwrap();
+        let mut task = tokio::spawn(async move {
+            client
+                .ensure_access()
+                .await
+                .map_err(|error| error.to_string())
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "refresh must wait for the file lock");
+        assert_eq!(server.request_count(), 0);
+
+        let fresh = OpenAiOAuthTokens {
+            access_token: Some("external-at".to_string()),
+            refresh_token: Some("external-rt".to_string()),
+            expires_at: Some(unix_now_seconds() + 3600.0),
+            account_id: Some("external-acct".to_string()),
+            env_access_token: false,
+        };
+        write_openai_oauth_tokens(&path, &fresh).unwrap();
+        drop(file_lock);
+
+        let joined = tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .expect("refresh should finish after the file lock is released");
+        joined
+            .expect("refresh task panicked")
+            .expect("refresh should reuse the fresh token from disk");
+
+        assert_eq!(server.request_count(), 0);
+        let state = probe.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("external-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("external-rt"));
+        assert_eq!(state.account_id.as_deref(), Some("external-acct"));
+        let on_disk = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("external-at"));
+    }
+
+    #[tokio::test]
+    async fn openai_refresh_failure_releases_locks_and_allows_retry() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(500, json!({"error": "temporary failure"})),
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "retry-at",
+                    "refresh_token": "retry-rt",
+                    "expires_in": 3600
+                }),
+            ),
+        ])
+        .await;
+        let client = refresh_test_client(&path, &server.url);
+
+        let error = client
+            .ensure_access()
+            .await
+            .expect_err("HTTP failure must fail the refresh");
+        assert!(!error.to_string().contains("old-rt"));
+        assert_eq!(server.request_count(), 1);
+        let unchanged = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(unchanged.access_token.as_deref(), Some("old-at"));
+        assert_eq!(unchanged.refresh_token.as_deref(), Some("old-rt"));
+
+        client.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 2);
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("retry-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("retry-rt"));
+    }
+
+    #[tokio::test]
+    async fn openai_refresh_coordinates_across_processes() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer, RefreshChildGate};
+
+        if let Some(gate) = RefreshChildGate::from_env() {
+            let client = refresh_test_client(&gate.token_file, &gate.token_url);
+            gate.signal_ready();
+            gate.wait_until_go().await;
+            let result = client.ensure_access().await;
+            let (access_token, refresh_token) = {
+                let state = client.tokens.lock().await;
+                (state.access_token.clone(), state.refresh_token.clone())
+            };
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            gate.write_result(&outcome, access_token.as_deref(), refresh_token.as_deref());
+            result.expect("child refresh must succeed");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(300)),
+        ])
+        .await;
+
+        let client = refresh_test_client(&path, &server.url);
+        let gate = RefreshChildGate::new(tmp.path(), &path, &server.url);
+        let module = module_path!();
+        let test_name = format!(
+            "{}::openai_refresh_coordinates_across_processes",
+            module.strip_prefix("lethe::").unwrap_or(module)
+        );
+        let child = gate.spawn_child(&test_name);
+        gate.wait_for_ready().await;
+        gate.signal_go();
+        client
+            .ensure_access()
+            .await
+            .expect("parent refresh must succeed");
+        gate.wait_for_child(child).await;
+
+        assert_eq!(server.request_count(), 1);
+        let request = server.requests().remove(0);
+        assert!(request.contains("refresh_token=old-rt"));
+
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("new-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        drop(state);
+
+        let child_result = gate.read_result();
+        assert_eq!(
+            child_result["ok"],
+            json!(true),
+            "child result: {child_result}"
+        );
+        assert_eq!(child_result["access_token"], json!("new-at"));
+        assert_eq!(child_result["refresh_token"], json!("new-rt"));
+
+        let on_disk = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
     }
 }
